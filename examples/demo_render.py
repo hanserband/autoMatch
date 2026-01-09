@@ -35,32 +35,6 @@ def main():
     # load from Wavefront .obj file
     mesh_ = sr.Mesh.from_obj(args.filename_input,
                              load_texture=True, texture_res=5, texture_type='surface')
-#角度和位置偏移量设置
-    # ---- 新增部分开始：设置初始角度 rx, ry, rz (以度为单位) ----
-    rx, ry, rz = 0, 90, 0  # 在这里设置旋转角度
-
-    # 转换为弧度
-    rx, ry, rz = np.radians(rx), np.radians(ry), np.radians(rz)
-
-    # 定义旋转矩阵 (XYZ顺序)
-    device = mesh_.vertices.device
-    Rx = torch.tensor([[1, 0, 0], [0, np.cos(rx), -np.sin(rx)], [0, np.sin(rx), np.cos(rx)]], device=device,
-                      dtype=torch.float32)
-    Ry = torch.tensor([[np.cos(ry), 0, np.sin(ry)], [0, 1, 0], [-np.sin(ry), 0, np.cos(ry)]], device=device,
-                      dtype=torch.float32)
-    Rz = torch.tensor([[np.cos(rz), -np.sin(rz), 0], [np.sin(rz), np.cos(rz), 0], [0, 0, 1]], device=device,
-                      dtype=torch.float32)
-
-    R = Rz @ Ry @ Rx  # 组合旋转矩阵
-
-    # 应用旋转: (N_vertices, 3) @ (3, 3) -> (N_vertices, 3)
-    # 注意 mesh_._vertices 形状通常是 (Batch_Size, N_vertices, 3)，这里 Batch_Size=1
-    mesh_._vertices = torch.matmul(mesh_._vertices, R.T)
-    # ---- 新增部分结束 ----
-
-    # 设定初始位置偏移量
-    offset = torch.tensor([0, 0, 0], device=mesh_.vertices.device).view(1, 1, 3)
-    mesh_._vertices = mesh_._vertices + offset
 
     # create renderer with SoftRas
     transform = sr.LookAt()
