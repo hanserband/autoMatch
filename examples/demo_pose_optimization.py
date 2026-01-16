@@ -1,4 +1,4 @@
-﻿import torch
+import torch
 import torch.nn as nn
 import numpy as np
 import imageio
@@ -16,44 +16,44 @@ import soft_renderer as sr
 print(f"[Check] Loaded SoftRas v{sr.__version__}")
 
 # ================= 2. 核心工具：手动透视与归一化 =================
-def manual_perspective_projection(mesh, fov=60):
-    vertices = mesh.vertices
-    x, y, z = vertices[:, :, 0], vertices[:, :, 1], vertices[:, :, 2]
-    
-    f = 1.0 / math.tan(math.radians(fov) / 2.0)
-    z_inv = 1.0 / (z + 1e-5)
-    
-    x_proj = x * z_inv * f
-    y_proj = y * z_inv * f
-    
-    out_vertices = torch.stack([x_proj, y_proj, z], dim=2)
-    
-    if hasattr(mesh, '_vertices'): mesh._vertices = out_vertices
-    else: mesh.vertices = out_vertices
-    return mesh
-
-def normalize_mesh(mesh):
-    if hasattr(mesh, '_vertices'): vertices = mesh._vertices
-    else: vertices = mesh.vertices
-    
-    v_min, v_max = vertices.min(dim=1)[0], vertices.max(dim=1)[0]
-    center = (v_min + v_max) / 2
-    vertices = vertices - center.unsqueeze(1)
-    
-    max_dist = torch.sqrt((vertices ** 2).sum(dim=-1)).max()
-    scale = 1.0 / (max_dist + 1e-6)
-    vertices = vertices * scale * 0.9
-    
-    if hasattr(mesh, '_vertices'): mesh._vertices = vertices
-    else: mesh.vertices = vertices
-    return mesh
+# def manual_perspective_projection(mesh, fov=60):
+#     vertices = mesh.vertices
+#     x, y, z = vertices[:, :, 0], vertices[:, :, 1], vertices[:, :, 2]
+#
+#     f = 1.0 / math.tan(math.radians(fov) / 2.0)
+#     z_inv = 1.0 / (z + 1e-5)
+#
+#     x_proj = x * z_inv * f
+#     y_proj = y * z_inv * f
+#
+#     out_vertices = torch.stack([x_proj, y_proj, z], dim=2)
+#
+#     if hasattr(mesh, '_vertices'): mesh._vertices = out_vertices
+#     else: mesh.vertices = out_vertices
+#     return mesh
+#
+# def normalize_mesh(mesh):
+#     if hasattr(mesh, '_vertices'): vertices = mesh._vertices
+#     else: vertices = mesh.vertices
+#
+#     v_min, v_max = vertices.min(dim=1)[0], vertices.max(dim=1)[0]
+#     center = (v_min + v_max) / 2
+#     vertices = vertices - center.unsqueeze(1)
+#
+#     max_dist = torch.sqrt((vertices ** 2).sum(dim=-1)).max()
+#     scale = 1.0 / (max_dist + 1e-6)
+#     vertices = vertices * scale * 0.9
+#
+#     if hasattr(mesh, '_vertices'): mesh._vertices = vertices
+#     else: mesh.vertices = vertices
+#     return mesh
 
 # ================= 3. 渲染器 =================
 class ManualSoftRenderer(nn.Module):
     def __init__(self, device, image_size=256, sigma=1e-4, gamma=1e-4):
         super().__init__()
         self.lighting = sr.Lighting()
-        self.look_at = sr.LookAt(perspective=False) 
+        self.look_at = sr.LookAt(perspective=True)
         self.rasterizer = sr.SoftRasterizer(image_size=image_size, sigma_val=sigma, gamma_val=gamma)
 
     def set_eyes_from_angles(self, dist, elev, azim):
@@ -62,7 +62,7 @@ class ManualSoftRenderer(nn.Module):
     def forward(self, mesh):
         mesh = self.lighting(mesh)
         mesh = self.look_at(mesh)
-        mesh = manual_perspective_projection(mesh, fov=60)
+        # mesh = manual_perspective_projection(mesh, fov=60)
         return self.rasterizer(mesh)
 
 # ================= 4. 关键：混合 Loss 函数 =================
@@ -134,7 +134,7 @@ class PoseOptimizationDemo:
         print(f"Loading model: {MESH_PATH}")
         self.mesh = sr.Mesh.from_obj(MESH_PATH, load_texture=True, texture_res=32, texture_type='surface')
         self.mesh = force_mesh_to_device(self.mesh, self.device)
-        self.mesh = normalize_mesh(self.mesh)
+        # self.mesh = normalize_mesh(self.mesh)
 
         print("Initializing Renderers...")
         # 渲染器 A: Sharp (清晰) - 用来生成 Target 和最终展示
@@ -150,6 +150,8 @@ class PoseOptimizationDemo:
     def generate_target_image(self):
         if hasattr(self.mesh, 'reset_matrix'): self.mesh.reset_matrix()
         self.renderer_sharp.set_eyes_from_angles(2.5, 20.0, 45.0)
+        # 【新增】设置 at 参数为 [0, 0.5, 0]
+        self.renderer_sharp.look_at.set_at([0, 0.5, 0])
         with torch.no_grad():
             target_image = self.renderer_sharp(self.mesh)
         
@@ -159,64 +161,77 @@ class PoseOptimizationDemo:
 
     def run(self):
         target_image = self.generate_target_image()
-        target_vis = target_image[0].permute(1,2,0).detach().cpu().numpy()
-        col1 = (target_vis[:,:,:3] * target_vis[:,:,3:] * 255).astype(np.uint8)
+        target_vis = target_image[0].permute(1, 2, 0).detach().cpu().numpy()
+        col1 = (target_vis[:, :, : 3] * target_vis[:, :, 3:] * 255).astype(np.uint8)
 
-        # 初始参数
-        opt_dist = torch.tensor([5.0], device=self.device, requires_grad=True)
-        opt_elev = torch.tensor([-30.0], device=self.device, requires_grad=True)
-        opt_azim = torch.tensor([110.0], device=self.device, requires_grad=True)
+        # 初始化可优化的相机参数
+        opt_dist = torch.tensor([2.5], device=self.device, requires_grad=True)
+        opt_elev = torch.tensor([20.0], device=self.device, requires_grad=True)
+        opt_azim = torch.tensor([45.0], device=self.device, requires_grad=True)
 
-        # 【核心修改】分开设置不同参数的学习率（利用Adam的param_groups）
-        # 距离参数：保持较小学习率0.02，避免震荡
-        # 角度参数：提高至0.08，加快收敛速度（可微调范围0.05~0.1）
+        # 【新增】初始化可优化的 at 参数 (相机朝向点)
+        opt_at_x = torch.tensor([0.0], device=self.device, requires_grad=True)
+        opt_at_y = torch.tensor([0.5], device=self.device, requires_grad=True)
+        opt_at_z = torch.tensor([0.0], device=self.device, requires_grad=True)
+
+        # 【修改】分开设置不同参数的学习率
         optimizer = torch.optim.Adam([
-            {'params': [opt_dist], 'lr': 0.5},    # 距离参数单独学习率
-            {'params': [opt_elev, opt_azim], 'lr': 1}  # 角度参数单独学习率（更大）
+            {'params': [opt_dist], 'lr': 0.5},  # 距离参数
+            {'params': [opt_elev, opt_azim], 'lr': 1.0},  # 角度参数
+            {'params': [opt_at_x, opt_at_y, opt_at_z], 'lr': 0.05}  # at 参数（较小学习率）
         ])
 
-        print("Starting optimization (Stable Mode)...")
+        print("Starting optimization (Stable Mode with at parameter)...")
         gif_path = os.path.join(OUTPUT_DIR, 'final_result.gif')
         writer = imageio.get_writer(gif_path, mode='I', duration=0.1)
-        
+
         for i in range(100):
             optimizer.zero_grad()
-            
+
+            # 【关键】构建 at 向量
+            at = torch.stack([opt_at_x, opt_at_y, opt_at_z], dim=-1)
+
             # 更新相机
             self.renderer_sharp.set_eyes_from_angles(opt_dist, opt_elev, opt_azim)
             self.renderer_train.set_eyes_from_angles(opt_dist, opt_elev, opt_azim)
-            
-            # 【调整 2】使用模糊的 renderer_train 进行前向传播
+
+            # 【新增】设置 at 参数
+            self.renderer_sharp.look_at.set_at(at)
+            self.renderer_train.look_at.set_at(at)
+
+            # 使用模糊的 renderer_train 进行前向传播
             pred_train = self.renderer_train(self.mesh)
-            
-            # 【调整 3】使用混合 Loss
+
+            # 使用混合 Loss
             loss = compute_loss(pred_train, target_image)
-            
+
             loss.backward()
             optimizer.step()
-            
+
             if i % 2 == 0:
-                print(f"Step {i:03d}: Loss={loss.item():.6f}")
-                
+                print(f"Step {i: 03d}:  Loss={loss.item():.6f} | "
+                      f"dist,elev,azim=[{opt_dist.item():.4f},{opt_elev.item():.4f},{opt_azim.item():.4f}] | "
+                      f"at=[{opt_at_x.item():.4f}, {opt_at_y.item():.4f}, {opt_at_z.item():.4f}]")
+
                 # 为了可视化好看，还是用清晰的渲染器画图
                 with torch.no_grad():
                     pred_vis = self.renderer_sharp(self.mesh)
-                
-                p_vis = pred_vis[0].permute(1,2,0).detach().cpu().numpy()
-                col2 = (p_vis[:,:,:3] * p_vis[:,:,3:] * 255).astype(np.uint8)
-                
+
+                p_vis = pred_vis[0].permute(1, 2, 0).detach().cpu().numpy()
+                col2 = (p_vis[:, :, :3] * p_vis[:, :, 3:] * 255).astype(np.uint8)
+
                 # Error Heatmap
                 diff = (pred_vis[:, :3] - target_image[:, :3]).pow(2).mean(dim=1).squeeze()
                 diff = diff / (diff.max() + 1e-6)
-                heatmap = plt.cm.inferno(diff.detach().cpu().numpy()) 
+                heatmap = plt.cm.inferno(diff.detach().cpu().numpy())
                 col4 = (heatmap[:, :, :3] * 255).astype(np.uint8)
 
-                sep = np.ones((256, 2, 3), dtype=np.uint8) * 255 
+                sep = np.ones((256, 2, 3), dtype=np.uint8) * 255
                 canvas = np.concatenate([col1, sep, col2, sep, col4], axis=1)
                 writer.append_data(canvas)
-        
+
         writer.close()
-        print(f"Done! GIF saved to: {gif_path}")
+        print(f"Done! GIF saved to:  {gif_path}")
 
 if __name__ == '__main__':
     demo = PoseOptimizationDemo()
